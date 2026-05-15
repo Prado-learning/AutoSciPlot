@@ -1,0 +1,31 @@
+[project]
+name = "autosciplot"
+version = "0.1.0"
+description = "Agent framework for generating scientific figures and technical visuals"
+authors = [
+    {name = "None"}
+]
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.14,<4.0"
+dependencies = [
+    "matplotlib (>=3.10.9,<4.0.0)",
+    "plotly (>=6.7.0,<7.0.0)",
+    "fastapi (>=0.136.1,<0.137.0)",
+    "uvicorn (>=0.47.0,<0.48.0)",
+    "kaleido (>=1.3.0,<2.0.0)",
+    "pandas (>=3.0.3,<4.0.0)",
+    "pydantic-settings (>=2.14.1,<3.0.0)",
+    "httpx (>=0.28.1,<0.29.0)"
+]
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "pytest (>=9.0.3,<10.0.0)",
+    "pytest-asyncio (>=1.3.0,<2.0.0)"
+]
