@@ -2,6 +2,7 @@ import { Download, FlaskConical, Image, Loader2, Sparkles } from "lucide-react";
 import { FormEvent, useMemo, useState } from "react";
 
 import { createFigure } from "./api";
+import ResearchWorkspace from "./ResearchWorkspace";
 import type { FigureIntent, FigureRequest, FigureResponse, OutputFormat, ProviderName } from "./types";
 
 const providerOptions: ProviderName[] = ["mock", "openai", "claude", "gemini", "deepseek"];
@@ -18,6 +19,36 @@ const defaultPrompt =
   "Create a journal-style three-panel figure comparing baseline and agent-assisted analysis across accuracy, runtime, and interpretability.";
 
 function App() {
+  const [view, setView] = useState<"research" | "figure">("research");
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <FlaskConical size={22} aria-hidden="true" />
+          <span>AutoSciPlot</span>
+        </div>
+        <nav className="workspace-nav" aria-label="工作区">
+          <button type="button" aria-pressed={view === "research"} onClick={() => setView("research")}>
+            研究任务
+          </button>
+          <button type="button" aria-pressed={view === "figure"} onClick={() => setView("figure")}>
+            科研绘图
+          </button>
+        </nav>
+      </header>
+
+      <div className="workspace-view" hidden={view !== "research"}>
+        <ResearchWorkspace active={view === "research"} />
+      </div>
+      <div className="workspace-view" hidden={view !== "figure"}>
+        <FigureWorkspace />
+      </div>
+    </div>
+  );
+}
+
+function FigureWorkspace() {
   const [prompt, setPrompt] = useState(defaultPrompt);
   const [provider, setProvider] = useState<ProviderName>("mock");
   const [intent, setIntent] = useState<FigureIntent>("research_figure");
@@ -80,16 +111,7 @@ function App() {
   }
 
   return (
-    <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <FlaskConical size={22} aria-hidden="true" />
-          <span>AutoSciPlot</span>
-        </div>
-        <div className="status-pill">{provider}</div>
-      </header>
-
-      <main className="workspace">
+      <main className="workspace" lang="en">
         <section className="panel controls">
           <form onSubmit={handleSubmit} className="form">
             <label className="field field-span">
@@ -163,8 +185,8 @@ function App() {
               <span className="eyebrow">Artifact</span>
               <h1>{artifact?.filename ?? "Draft canvas"}</h1>
             </div>
-            <button className="icon-button" type="button" onClick={downloadArtifact} disabled={!artifact}>
-              <Download size={18} />
+            <button className="icon-button" type="button" aria-label="Download figure" onClick={downloadArtifact} disabled={!artifact}>
+              <Download size={18} aria-hidden="true" />
             </button>
           </div>
 
@@ -201,7 +223,6 @@ function App() {
           ) : null}
         </section>
       </main>
-    </div>
   );
 }
 

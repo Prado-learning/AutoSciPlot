@@ -6,9 +6,20 @@ services:
     env_file:
       - .env
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./artifacts:/app/artifacts
+      - ./storage:/app/storage
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-m", "app.worker"]
+    env_file:
+      - .env
+    volumes:
+      - ./storage:/app/storage
 
   frontend:
     image: node:20-alpine
@@ -17,7 +28,7 @@ services:
     environment:
       VITE_API_BASE_URL: http://localhost:8000/api
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
       - ./frontend:/app/frontend
     depends_on:
