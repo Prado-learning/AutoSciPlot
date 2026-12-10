@@ -1,6 +1,6 @@
 # AutoSciPlot
 
-AutoSciPlot is an agent framework for generating scientific figures and technical presentation visuals. The initial implementation provides a production-shaped scaffold: a FastAPI agent runtime, provider adapters for multiple LLM vendors, a tool boundary for figure rendering, async job endpoints, and a React workspace for interactive use.
+AutoSciPlot pairs a research workspace with scientific figure generation. The research employee plans a task, searches for sources, reads and saves evidence, revises its plan, and writes a cited Markdown report. A separate Worker and SQLite keep research runs independent of browser and API restarts.
 
 Repository target:
 
@@ -10,6 +10,8 @@ https://github.com/Prado-learning/AutoSciPlot.git
 
 ## What This Framework Provides
 
+- Research Harness with durable actions, recovery, call and time budgets, and a trace for each run.
+- StepFun research preset plus configurable OpenAI-compatible endpoints in the React model settings.
 - Agent workflow: planner -> renderer tool -> critic.
 - Provider abstraction: OpenAI-compatible APIs, Claude, Gemini, DeepSeek, and a local mock provider.
 - Scientific figure schema: intent, audience, style, constraints, data context, output format.
@@ -33,6 +35,12 @@ flowchart LR
   Agent --> Tools[Figure tools]
   Tools --> SVG[Editable SVG artifact]
   API --> Jobs[In-memory job store]
+  API --> DB[(Research queue, checkpoints and reports)]
+  DB --> Worker[Research Worker]
+  Worker --> Harness[Research Harness]
+  Harness --> Gateway[StepFun or custom model relay]
+  Harness --> Evidence[Search, read, save findings]
+  Harness --> DB
 ```
 
 The agent is intentionally split into orchestration, model providers, domain schemas, services, and tools. That separation keeps API keys isolated, avoids provider lock-in, and makes it straightforward to add new renderers such as Matplotlib, Plotly, Mermaid, PPTX, or a sandboxed code executor.
@@ -43,13 +51,17 @@ The agent is intentionally split into orchestration, model providers, domain sch
 .
 ├── backend
 │   ├── app
-│   │   ├── agents              # Agent orchestration and state
+│   │   ├── agents              # Figure orchestration and state
 │   │   ├── api                 # FastAPI routes
 │   │   ├── core                # Settings and infrastructure
+│   │   ├── employees           # Research role, tools, and report verification
+│   │   ├── harness             # Model decisions, context, and execution loop
+│   │   ├── infra               # Research gateway, queue, storage, tools, and export
 │   │   ├── models              # Request/response schemas
 │   │   ├── providers           # LLM provider adapters
 │   │   ├── services            # Job store and app services
-│   │   └── tools               # Figure rendering tools
+│   │   ├── tools               # Figure rendering tools
+│   │   └── worker.py           # Independent research worker
 │   ├── tests
 │   ├── Dockerfile
 │   └── pyproject.toml
@@ -70,7 +82,7 @@ The agent is intentionally split into orchestration, model providers, domain sch
 Copy-Item .env.example .env
 ```
 
-The mock provider works without API keys. To use real models, fill the corresponding key in `.env` and choose the provider in the UI or request payload.
+The figure generation workspace offers a local mock provider. The research workspace requires a configured StepFun or OpenAI-compatible model profile.
 
 ### 2. Start backend
 
@@ -78,7 +90,7 @@ The mock provider works without API keys. To use real models, fill the correspon
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e .\backend[dev]
-uvicorn app.main:app --app-dir backend --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
 ```
 
 Health check:
@@ -91,7 +103,7 @@ Invoke-RestMethod http://localhost:8000/health
 
 ```powershell
 npm --prefix frontend install
-npm --prefix frontend run dev
+npm --prefix frontend run dev -- --host 127.0.0.1
 ```
 
 Open:
@@ -99,6 +111,33 @@ Open:
 ```text
 http://localhost:5173
 ```
+
+### 4. Start the research Worker
+
+From the same workspace and Python environment in a separate terminal:
+
+```powershell
+python -m app.worker
+```
+
+The backend and Worker both read `RESEARCH_DB_PATH`, which defaults to `storage/research.sqlite3`. Keep their working directory or absolute database path consistent. Docker Compose runs both processes and shares `./storage` between them.
+
+### Run a research task
+
+1. On the **研究任务** tab, open **模型设置** to save a StepFun profile or an OpenAI-compatible relay. Enter the provider's model ID, API key, and base URL or complete `/chat/completions` URL. You can also set `STEPFUN_API_KEY` in `.env` before starting both processes. Use **测试连接** to check the model before submitting.
+2. Enter the research question and submit it. For open-ended research, enter the topic and desired comparison dimensions. The run starts with an empty candidate list. The model generates search queries, chooses subjects from the live results, reads public sources, and writes a cited report. The selected run shows its report above the event trace when available, with a Markdown download. If research stalls or reaches its final request after reading sources, the Worker can spend the remaining model budget drafting from those sources.
+
+Research runs require a configured model profile. Profiles are available to the Worker after the browser closes. Saved keys are encrypted on the server and profile responses omit the key. Preserve the `*.model-key` file alongside its database when moving saved profiles.
+
+For broad web search, add `BRAVE_SEARCH_API_KEY` to `.env`. Without it, live runs search public GitHub repositories, which is useful for software research. Reading is limited to supported public HTTPS hosts configured through `RESEARCH_ALLOWED_HOSTS`. Custom model relay hosts use HTTPS. A trusted loopback relay can be enabled explicitly with `RESEARCH_ALLOW_LOCAL_MODEL_ENDPOINTS=true` for development. A trusted TUN network that returns synthetic DNS addresses for custom HTTPS relays can be enabled with `RESEARCH_ALLOW_FAKE_IP_MODEL_ENDPOINTS=true`.
+
+The model configuration routes are intended for local use. Run the API on `127.0.0.1` unless you have added authentication. To export a completed run's plan, notes, source text, trace, and report from SQLite:
+
+```powershell
+python -m app.infra.artifacts.export YOUR_RUN_ID
+```
+
+The [research action protocol](backend/app/models/research.py) defines the decisions and tool arguments accepted by the Harness. The [SQLite store](backend/app/infra/state/sqlite.py) persists checkpoints, budgets, leases, and events for recovery. The [research worker tests](backend/tests/test_research.py) include a process interruption and recovery case.
 
 ## API Examples
 

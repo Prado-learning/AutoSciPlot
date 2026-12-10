@@ -17,11 +17,12 @@ build/
 node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
 
 # Environment and generated outputs
 .env
 .env.local
-artifacts/
+/artifacts/
 storage/
 logs/
 
