@@ -3,6 +3,7 @@ import logging
 import random
 import time
 from contextlib import suppress
+from urllib.parse import urlsplit, urlunsplit
 
 from app.employees.deep_researcher.employee import (
     checkpoint,
@@ -27,11 +28,31 @@ from app.harness.context_manager import (
 from app.infra.gateway.model_gateway import ModelCallError, ModelGateway
 from app.infra.state.sqlite import BudgetExceeded, Lease, LeaseLost, Store
 from app.infra.tools.registry import ToolError
-from app.models.research import ACTION, Finish, RevisePlan, ToolCall
+from app.models.research import ACTION, Finish, RevisePlan, ToolCall, source_read_settings
 
 LOGGER = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 MAX_STALLED = 8
+_FORCED_SYNTHESIS_REASONS = {
+    "stalled": "连续多步未获得新证据，已基于已读资料生成阶段性报告。",
+    "budget_limit": "临近任务预算上限，已基于已读资料生成阶段性报告。",
+    "repair_fallback": "动作校验未通过，已基于已读资料生成阶段性报告。",
+}
+
+
+def _normalize_url_key(url: str) -> str:
+    try:
+        parts = urlsplit(url.strip())
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower().rstrip(".")
+        if not scheme or not host:
+            return url.strip()
+        port = parts.port
+        netloc = host if (port is None or (scheme == "https" and port == 443)) else f"{host}:{port}"
+        path = parts.path.rstrip("/") or "/"
+        return urlunsplit((scheme, netloc, path, parts.query, ""))
+    except ValueError:
+        return url.strip()
 
 
 def record(state: dict, value: dict, *, progress: bool = False) -> None:
@@ -76,6 +97,7 @@ class Runner:
         reason: str,
         status: str = "partial",
         stage: str = "report",
+        error_code: str | None = None,
     ) -> None:
         findings, _ = select_findings(state, None)
         state["reason"] = reason
@@ -83,8 +105,11 @@ class Runner:
             reason += " 没有已核验的研究发现，未生成报告。"
             state["reason"] = reason
         report = render_report(run, state, findings, [], reason=reason) if findings else None
+        extra = {"error_code": error_code} if error_code else {}
         with suppress(LeaseLost):
-            self.store.finish(lease, status, state, event(stage, f"run.{status}", reason), report)
+            self.store.finish(
+                lease, status, state, event(stage, f"run.{status}", reason, **extra), report
+            )
 
     async def run(self, lease: Lease) -> None:
         spec = employee_spec()
@@ -101,12 +126,30 @@ class Runner:
                 if action is None:
                     stalled = state["stalled"] >= MAX_STALLED
                     closing = self.closing(run, state)
+                    budget = run["budget"]
+                    usage = run["usage"]
+                    decision_budget_spent = usage["steps"] >= budget["max_steps"]
+                    last_model_call = budget["max_model_calls"] - usage["model_calls"] == 1
                     if self.can_synthesize(run, state) and (
-                        state.get("synthesis_requested") or stalled or closing
+                        state.get("synthesis_requested")
+                        or stalled
+                        or decision_budget_spent
+                        or last_model_call
                     ):
-                        action = self.store.stage(lease, "synthesize", {})
+                        trigger = (
+                            "manual"
+                            if state.get("synthesis_requested")
+                            else ("stalled" if stalled else "budget_limit")
+                        )
+                        action = self.store.stage(lease, "synthesize", {"trigger": trigger})
                     elif stalled:
-                        self.conclude(lease, run, state, "连续多步没有新增资料，已保存可验证部分。")
+                        self.conclude(
+                            lease,
+                            run,
+                            state,
+                            "连续多步没有新增资料，已保存可验证部分。",
+                            error_code="stalled",
+                        )
                         return
                     else:
                         action = self.store.stage(
@@ -117,7 +160,9 @@ class Runner:
                     and self.can_synthesize(run, state)
                     and run["budget"]["max_model_calls"] - run["usage"]["model_calls"] == 1
                 ):
-                    self.queue_synthesis(lease, action, state, "为最终报告保留剩余模型请求。")
+                    self.queue_synthesis(
+                        lease, action, state, "为最终报告保留剩余模型请求。", trigger="budget_limit"
+                    )
                     continue
                 if action["kind"] == "decide":
                     if await self.decide(lease, run, state, action):
@@ -134,22 +179,30 @@ class Runner:
                     "max_model_calls": "达到模型请求上限。",
                     "max_tool_calls": "达到外部工具请求上限。",
                 }.get(str(exc), "达到任务预算上限。")
-                self.conclude(lease, run, state, reason)
+                self.conclude(lease, run, state, reason, error_code=str(exc))
                 return
             except LeaseLost:
                 return
             except Exception as exc:
                 LOGGER.error("Research run %s failed with %s", lease.run_id, type(exc).__name__)
-                self.conclude(lease, run, state, "研究执行发生内部错误。", "failed")
+                self.conclude(
+                    lease,
+                    run,
+                    state,
+                    "研究执行发生内部错误。",
+                    "failed",
+                    error_code=type(exc).__name__,
+                )
                 return
 
     @staticmethod
-    def closing(run: dict, state: dict) -> bool:
+    def closing(run: dict, state: dict, *, pending_decision: bool = False) -> bool:
         budget, usage = run["budget"], run["usage"]
+        remaining_steps = budget["max_steps"] - usage["steps"]
         return bool(
             state["plan"]
             and (
-                budget["max_steps"] - usage["steps"] <= 1
+                remaining_steps <= (0 if pending_decision else 1)
                 or budget["max_model_calls"] - usage["model_calls"] <= 1
             )
         )
@@ -165,36 +218,80 @@ class Runner:
             and run["budget"]["max_model_calls"] - run["usage"]["model_calls"] > reserved
         )
 
-    def queue_synthesis(self, lease: Lease, action: dict, state: dict, reason: str) -> None:
+    def queue_synthesis(
+        self, lease: Lease, action: dict, state: dict, reason: str, *, trigger: str = "finish"
+    ) -> None:
         state.pop("repair", None)
         self.store.commit(
             lease,
             action["id"],
             state,
-            event("report", "report.synthesis_queued", reason),
-            next_action={"kind": "synthesize", "payload": {}},
+            event("report", "report.synthesis_queued", reason, trigger=trigger),
+            next_action={"kind": "synthesize", "payload": {"trigger": trigger}},
         )
 
     async def synthesize(self, lease: Lease, run: dict, state: dict, action: dict) -> None:
         if action["attempts"] >= MAX_ATTEMPTS:
-            self.conclude(lease, run, state, "模型成稿达到尝试上限，已保留可核验内容。")
+            self.conclude(
+                lease,
+                run,
+                state,
+                "模型成稿达到尝试上限，已保留可核验内容。",
+                error_code="max_attempts",
+            )
             return
         action_id = action["id"]
+        trigger = (action.get("payload") or {}).get("trigger", "finish")
+        repair = state.get("synthesis_repair")
         attempt = self.store.begin(lease, action_id, "model")
         started = time.monotonic()
         try:
             timeout = self.timeout(run)
             async with asyncio.timeout(timeout):
-                result = await synthesize_report(run, state, self.gateway, timeout)
-        except (SynthesisError, ModelCallError, TimeoutError) as exc:
+                result = await synthesize_report(
+                    run, state, self.gateway, timeout, repair=str(repair) if repair else None
+                )
+        except SynthesisError as exc:
+            if (
+                not repair
+                and attempt < MAX_ATTEMPTS
+                and run["budget"]["max_model_calls"] - run["usage"]["model_calls"] > 1
+            ):
+                state["synthesis_repair"] = str(exc)
+                self.store.commit(
+                    lease,
+                    action_id,
+                    state,
+                    event("report", "report.repair", str(exc), error_code="synthesis_invalid"),
+                    status="retry_wait",
+                    retry_at=time.time(),
+                )
+                return
+            self.conclude(lease, run, state, str(exc), error_code="synthesis_invalid")
+            return
+        except (ModelCallError, TimeoutError) as exc:
             if self.retry(lease, run, state, action, attempt, "report", exc):
                 return
-            self.conclude(lease, run, state, str(exc) or "模型成稿请求超时。")
+            self.conclude(
+                lease,
+                run,
+                state,
+                str(exc) or "模型成稿请求超时。",
+                error_code=getattr(exc, "code", None) or "timeout",
+            )
             return
         state.pop("synthesis_requested", None)
-        status = "partial" if result.truncated else "succeeded"
-        reason = "模型输出达到长度上限，已保存带引用的部分报告。" if result.truncated else None
+        state.pop("synthesis_repair", None)
+        forced_reason = _FORCED_SYNTHESIS_REASONS.get(trigger)
+        if result.truncated and forced_reason:
+            reason = f"{forced_reason} 模型输出达到长度上限，已保存可追溯部分。"
+        elif result.truncated:
+            reason = "模型输出达到长度上限，已保存带引用的部分报告。"
+        else:
+            reason = forced_reason
+        status = "partial" if (result.truncated or forced_reason) else "succeeded"
         state["reason"] = reason
+        extra = {"usage": result.usage} if result.usage else {}
         self.store.commit(
             lease,
             action_id,
@@ -205,7 +302,9 @@ class Runner:
                 reason or "模型已依据已读资料生成 Markdown 报告。",
                 model=result.model,
                 mode="direct_markdown",
+                trigger=trigger,
                 duration_ms=round((time.monotonic() - started) * 1000),
+                **extra,
             ),
             status=status,
             report=result.markdown,
@@ -218,7 +317,7 @@ class Runner:
             return True
         attempt = self.store.begin(lease, action_id, "model")
         start = time.monotonic()
-        closing = action["payload"]["closing"] or self.closing(run, state)
+        closing = action["payload"]["closing"] or self.closing(run, state, pending_decision=True)
         repair = state.get("repair")
         finish_reason = None
         try:
@@ -237,7 +336,9 @@ class Runner:
                     research_action=not state.get("text_mode", False),
                 )
             model_name = result.model
-            finish_reason = (result.raw or {}).get("finish_reason")
+            raw = result.raw or {}
+            finish_reason = raw.get("finish_reason")
+            usage = raw.get("usage") if isinstance(raw.get("usage"), dict) and raw.get("usage") else None
             decision = parse_action(result.text)
             allowed = allowed_actions(state, closing)
             if decision.kind not in allowed:
@@ -254,7 +355,11 @@ class Runner:
                 repair or run["budget"]["max_model_calls"] - run["usage"]["model_calls"] <= 2
             ):
                 self.queue_synthesis(
-                    lease, action, state, f"动作校验未通过，改用已读资料成稿。{feedback}"
+                    lease,
+                    action,
+                    state,
+                    f"动作校验未通过，改用已读资料成稿。{feedback}",
+                    trigger="repair_fallback",
                 )
                 return False
             if not repair and attempt < MAX_ATTEMPTS:
@@ -267,6 +372,7 @@ class Runner:
                         "model",
                         "model.repair",
                         feedback,
+                        error_code=exc.code,
                         validator_code=exc.code,
                         validator_issues=exc.issues,
                         finish_reason=finish_reason,
@@ -277,7 +383,13 @@ class Runner:
             else:
                 status = "partial" if state["findings"] else "failed"
                 self.conclude(
-                    lease, run, state, f"修正后的模型动作未通过校验。{feedback}", status, "model"
+                    lease,
+                    run,
+                    state,
+                    f"修正后的模型动作未通过校验。{feedback}",
+                    status,
+                    "model",
+                    error_code=exc.code,
                 )
             return True
         except (ModelCallError, TimeoutError) as exc:
@@ -291,6 +403,7 @@ class Runner:
                         "model",
                         "model.format_fallback",
                         "当前模型端点拒绝 JSON Mode，改用文本输出和动作校验。",
+                        error_code="model_format_request",
                     ),
                     status="retry_wait",
                     retry_at=time.time(),
@@ -299,10 +412,17 @@ class Runner:
             if self.retry(lease, run, state, action, attempt, "model", exc):
                 return True
             self.conclude(
-                lease, run, state, str(exc) or "模型调用达到超时或重试上限。", "failed", "model"
+                lease,
+                run,
+                state,
+                str(exc) or "模型调用达到超时或重试上限。",
+                "failed",
+                "model",
+                error_code=getattr(exc, "code", None) or "timeout",
             )
             return True
         state.pop("repair", None)
+        usage_detail = {"usage": usage} if usage else {}
         self.store.commit(
             lease,
             action_id,
@@ -314,6 +434,7 @@ class Runner:
                 model=model_name,
                 duration_ms=round((time.monotonic() - start) * 1000),
                 finish_reason=finish_reason,
+                **usage_detail,
             ),
             next_action={
                 "kind": decision.kind,
@@ -342,11 +463,20 @@ class Runner:
         retry_at = time.time() + delay
         if retry_at >= run["deadline_at"]:
             return False
+        error_code = getattr(exc, "code", None) or (
+            "timeout" if isinstance(exc, TimeoutError) else "retryable_error"
+        )
         self.store.commit(
             lease,
             action["id"],
             state,
-            event(stage, "action.retry", str(exc) or "调用超时。", retry_at=retry_at),
+            event(
+                stage,
+                "action.retry",
+                str(exc) or "调用超时。",
+                retry_at=retry_at,
+                error_code=error_code,
+            ),
             status="retry_wait",
             retry_at=retry_at,
         )
@@ -392,12 +522,25 @@ class Runner:
             tool, args = self.web_tools.authorize(tool_name, decision.args, available_tools(state))
             cache_key = ""
             cached = None
+            timeout = self.timeout(run)
             if tool_name == "web_search":
                 cache_key = " ".join(args.query.lower().split())
                 cached = state["searches"].get(cache_key)
             elif tool_name == "read_source":
-                cache_key = args.url
-                cached = state["sources"].get(state["urls"].get(cache_key))
+                read_settings = source_read_settings(state)
+                cache_key = _normalize_url_key(args.url)
+                cached = state["sources"].get(
+                    state["urls"].get(cache_key) or state["urls"].get(args.url)
+                )
+                web_source_count = sum(
+                    not source.get("attachment_kind") for source in state["sources"].values()
+                )
+                if cached is None and web_source_count >= read_settings.max_sources:
+                    raise ToolError(
+                        "已达到本任务的资料读取上限。可以使用已读资料、保存发现或结束研究。",
+                        code="source_limit",
+                    )
+                timeout = min(timeout, read_settings.timeout_seconds)
             if cached is None and action["attempts"] >= MAX_ATTEMPTS:
                 raise ToolError("工具调用达到尝试上限，请尝试其他资料。")
             if (
@@ -410,7 +553,7 @@ class Runner:
                 lease, action_id, "tool" if tool.external and cached is None else None
             )
             if cached is None:
-                async with asyncio.timeout(self.timeout(run)):
+                async with asyncio.timeout(timeout):
                     result = await tool.handle(args, state)
             else:
                 result = cached
@@ -432,18 +575,53 @@ class Runner:
                     "candidate_count": len(result["results"]),
                 }
             elif tool_name == "read_source":
-                progress = result["id"] not in state["sources"]
-                state["sources"][result["id"]] = result
-                state["urls"][cache_key] = result["id"]
-                prefix = "已复用缓存" if cached is not None else "已读取"
-                message = f"{prefix} {result['title']}。"
-                info = {
-                    "source_id": result["id"],
-                    "url": result["url"],
-                    "title": result["title"],
-                    "cached": cached is not None,
-                }
-                evidence = {"source_id": result["id"], "source_url": result["url"]}
+                content_hash = result.get("content_hash")
+                duplicate = (
+                    next(
+                        (
+                            existing
+                            for existing in state["sources"].values()
+                            if existing.get("content_hash") == content_hash
+                            and not existing.get("attachment_kind")
+                            and existing["id"] != result["id"]
+                        ),
+                        None,
+                    )
+                    if cached is None and content_hash
+                    else None
+                )
+                if duplicate is not None:
+                    state["urls"][cache_key] = duplicate["id"]
+                    state["urls"][_normalize_url_key(result["url"])] = duplicate["id"]
+                    progress = False
+                    message = f"内容与已读取的 {duplicate['title']} 相同，已复用来源 {duplicate['id']}。"
+                    info = {
+                        "source_id": duplicate["id"],
+                        "url": duplicate["url"],
+                        "title": duplicate["title"],
+                        "cached": True,
+                        "requested_url": args.url,
+                    }
+                    evidence = {
+                        "source_id": duplicate["id"],
+                        "source_url": duplicate["url"],
+                        "duplicate_url": result["url"],
+                    }
+                else:
+                    progress = result["id"] not in state["sources"]
+                    state["sources"][result["id"]] = result
+                    state["urls"][cache_key] = result["id"]
+                    state["urls"][_normalize_url_key(result["url"])] = result["id"]
+                    prefix = "已复用缓存" if cached is not None else "已读取"
+                    message = f"{prefix} {result['title']}。"
+                    info = {
+                        "source_id": result["id"],
+                        "url": result["url"],
+                        "title": result["title"],
+                        "cached": cached is not None,
+                        "requested_url": args.url,
+                    }
+                    evidence = {"source_id": result["id"], "source_url": result["url"]}
             elif tool_name == "search_source":
                 source = state["sources"][result["source_id"]]
                 known = {excerpt["id"] for excerpt in source["excerpts"]}
@@ -488,17 +666,29 @@ class Runner:
             if self.retry(lease, run, state, action, attempt, "tool", exc):
                 return True
             reason = str(exc) or "工具调用超时。"
+            error_code = getattr(exc, "code", None) or (
+                "timeout" if isinstance(exc, TimeoutError) else "tool_error"
+            )
             if getattr(exc, "fatal", False):
-                self.conclude(lease, run, state, reason, "failed", "tool")
+                self.conclude(lease, run, state, reason, "failed", "tool", error_code=error_code)
                 return True
             observation = {"tool": tool_name, "error": reason}
             if tool_name == "read_source" and isinstance(decision.args.get("url"), str):
-                observation["attempted_url"] = decision.args["url"][:1024]
+                attempted_url = decision.args["url"][:1024]
+                observation["attempted_url"] = attempted_url
+                if error_code == "host_not_allowed":
+                    host = (urlsplit(attempted_url).hostname or "").lower().rstrip(".")
+                    blocked = state.setdefault("blocked_hosts", [])
+                    if host and host not in blocked and len(blocked) < 16:
+                        blocked.append(host)
             if tool_name == "web_search" and isinstance(decision.args.get("query"), str):
                 observation["query"] = decision.args["query"][:350]
             record(state, observation)
             self.store.commit(
-                lease, action_id, state, event("tool", "tool.error", reason, tool=tool_name)
+                lease,
+                action_id,
+                state,
+                event("tool", "tool.error", reason, tool=tool_name, error_code=error_code),
             )
         return False
 

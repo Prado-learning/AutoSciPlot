@@ -1,6 +1,6 @@
 # AutoSciPlot
 
-AutoSciPlot pairs a research workspace with scientific figure generation. The research employee plans a task, searches for sources, reads and saves evidence, revises its plan, and writes a cited Markdown report. A separate Worker and SQLite keep research runs independent of browser and API restarts.
+AutoSciPlot provides a research workspace. The research employee plans a task, searches for sources, reads and saves evidence, revises its plan, and writes a cited Markdown report. A separate Worker and SQLite keep research runs independent of browser and API restarts. The original figure generation endpoint remains available through the API.
 
 Repository target:
 
@@ -17,7 +17,7 @@ https://github.com/Prado-learning/AutoSciPlot.git
 - Scientific figure schema: intent, audience, style, constraints, data context, output format.
 - Tool boundary: deterministic SVG renderer today, export/rendering tools can be extended later.
 - API surface: synchronous figure generation and async job execution.
-- Frontend: React + Vite console with provider selection, prompt controls, preview, and artifact download.
+- Frontend: React + Vite research console with model settings, task history, execution traces, and Markdown preview and download.
 - Deployment base: Dockerfile and docker-compose for backend/frontend development.
 
 ## Architecture
@@ -82,7 +82,7 @@ The agent is intentionally split into orchestration, model providers, domain sch
 Copy-Item .env.example .env
 ```
 
-The figure generation workspace offers a local mock provider. The research workspace requires a configured StepFun or OpenAI-compatible model profile.
+The research workspace requires a configured StepFun or OpenAI-compatible model profile. The figure generation API offers a local mock provider.
 
 ### 2. Start backend
 
@@ -120,12 +120,16 @@ From the same workspace and Python environment in a separate terminal:
 python -m app.worker
 ```
 
-The backend and Worker both read `RESEARCH_DB_PATH`, which defaults to `storage/research.sqlite3`. Keep their working directory or absolute database path consistent. Docker Compose runs both processes and shares `./storage` between them.
+The backend and Worker both read `RESEARCH_DB_PATH`, which defaults to `storage/research.sqlite3`. Keep their working directory or absolute database path consistent. Docker Compose runs both processes and shares `./storage` between them. Set `RESEARCH_WORKER_CONCURRENCY` to configure how many runs each Worker process can handle at once (default 2). The role's `max_concurrent_runs` in `employee.yaml` limits active runs for that role across Worker processes. `python -m app.worker --once` claims at most one run.
 
 ### Run a research task
 
-1. On the **研究任务** tab, open **模型设置** to save a StepFun profile or an OpenAI-compatible relay. Enter the provider's model ID, API key, and base URL or complete `/chat/completions` URL. You can also set `STEPFUN_API_KEY` in `.env` before starting both processes. Use **测试连接** to check the model before submitting.
-2. Enter the research question and submit it. For open-ended research, enter the topic and desired comparison dimensions. The run starts with an empty candidate list. The model generates search queries, chooses subjects from the live results, reads public sources, and writes a cited report. The selected run shows its report above the event trace when available, with a Markdown download. If research stalls or reaches its final request after reading sources, the Worker can spend the remaining model budget drafting from those sources.
+1. Open **模型设置** to save a StepFun profile or an OpenAI-compatible relay. Enter the provider's model ID, API key, and base URL or complete `/chat/completions` URL. You can also set `STEPFUN_API_KEY` in `.env` before starting both processes. Use **测试连接** to check the model before submitting.
+2. Enter the research question in the conversation composer. Use **＋** to attach TXT, Markdown, CSV, JSON, text PDF, DOCX, PNG, JPEG, or WebP files. A submission supports up to four files, at most 8 MiB each and 20 MiB combined. Image reading uses the selected model's vision capability. Open **资料读取设置** to change the maximum number of web sources and the timeout per read. The API snapshots these settings for retries and recovery.
+3. The model starts open-ended research with an empty candidate list. Each decision uses the evidence and task state to choose a search, document read, note, plan revision, or report. The decision count is determined during execution. The limits on steps, requests, and elapsed time are upper bounds.
+4. The selected conversation shows the running usage counts, **中间成果**, and execution records. When the task ends, the usage counts show the actual total for that run. Intermediate work includes the current plan, source excerpts, and findings with citation IDs. The final report can be previewed and downloaded as Markdown.
+
+Drag the right edge of **任务历史** to resize it on a wide screen. The focused divider also accepts the left and right arrow keys. History actions support pinning, renaming the displayed title, and hiding a task from the list. Research briefs, job execution, and reports are stored separately from history metadata.
 
 Research runs require a configured model profile. Profiles are available to the Worker after the browser closes. Saved keys are encrypted on the server and profile responses omit the key. Preserve the `*.model-key` file alongside its database when moving saved profiles.
 
@@ -138,6 +142,10 @@ python -m app.infra.artifacts.export YOUR_RUN_ID
 ```
 
 The [research action protocol](backend/app/models/research.py) defines the decisions and tool arguments accepted by the Harness. The [SQLite store](backend/app/infra/state/sqlite.py) persists checkpoints, budgets, leases, and events for recovery. The [research worker tests](backend/tests/test_research.py) include a process interruption and recovery case.
+
+The research API exposes settings at `GET /api/research/read-settings`. Pass `read_settings` with `max_sources` and `timeout_seconds` when submitting a run. `GET /api/research/runs/{id}/progress` returns the saved plan, source previews and findings to the workbench while the run is active and after it ends.
+
+See the [employee and platform boundaries](docs/employee-boundaries.md) for the current role inventory and the extension points for future roles.
 
 ## API Examples
 

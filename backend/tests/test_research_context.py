@@ -77,6 +77,22 @@ def test_cached_read_restores_older_source_to_the_full_excerpt_view() -> None:
     assert "Use save_findings" in request[0].content
 
 
+def test_stalled_context_exposes_read_aliases_and_an_explicit_exit() -> None:
+    state = _state()
+    alias = "https://example.test/duplicate"
+    state["urls"] = {alias: "s-0"}
+    state["stalled"] = 3
+    request = messages(
+        {"task": "compare", "budget": {}, "usage": {}}, state, "role", closing=False, repair=None
+    )
+
+    data = json.loads(request[1].content)
+    assert data["already_read_urls"] == [alias]
+    assert "finish" in data["allowed_actions"]
+    assert "specific unread source" in request[0].content
+    assert "or finish with the evidence already available" in request[0].content
+
+
 def test_search_source_matches_stay_in_context_with_original_ids() -> None:
     state = _state()
     matches = [{"id": "e-72", "text": "Atlas can compact context."}]
@@ -100,3 +116,14 @@ def test_closing_requests_conclusions_with_finding_ids() -> None:
         '"conclusions":[{"dimension":"...","claim":"...","finding_ids":[...]}]'
         in request[0].content
     )
+
+
+def test_blocked_hosts_are_exposed_to_prevent_repeat_errors() -> None:
+    state = _state()
+    state["blocked_hosts"] = ["docs.langchain.com"]
+    request = messages(
+        {"task": "compare", "budget": {}, "usage": {}}, state, "role", closing=False, repair=None
+    )
+    data = json.loads(request[1].content)
+    assert data["blocked_hosts"] == ["docs.langchain.com"]
+    assert "blocked_hosts" in request[0].content

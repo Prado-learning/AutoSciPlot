@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
@@ -171,6 +172,7 @@ class ProfileStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.key_path = self.path.with_name(f"{self.path.name}.model-key")
         with closing(self._connect()) as conn, conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS model_profiles (
                     id TEXT PRIMARY KEY,
@@ -333,9 +335,14 @@ def _check_status(response: httpx.Response, *, structured_request: bool = False)
     )
 
 
+@lru_cache(maxsize=8)
+def open_profile_store(path: Path) -> ProfileStore:
+    return ProfileStore(path)
+
+
 class ModelGateway:
-    def __init__(self, path: str | Path) -> None:
-        self.profiles = ProfileStore(path)
+    def __init__(self, path: str | Path, profiles: ProfileStore | None = None) -> None:
+        self.profiles = profiles or open_profile_store(Path(path).expanduser().resolve())
 
     async def complete(
         self,

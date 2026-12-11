@@ -3,22 +3,26 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api import research_routes
 from app.core.config import settings
 from app.employees.deep_researcher.employee import employee_spec, tool_registry
 from app.harness.action_parser import InvalidAction
 from app.harness.context_manager import allowed_actions, available_tools
 from app.harness.loop import Runner, ground_plan
 from app.infra.artifacts.export import export_run
+from app.infra.gateway.model_gateway import ModelCallError
 from app.infra.queue.worker import consume
-from app.infra.state.sqlite import Store
+from app.infra.state.sqlite import LeaseLost, Store
+from app.infra.tools.registry import ToolError
 from app.infra.tools.web import make_source
 from app.main import create_app
-from app.models.research import RevisePlan
+from app.models.research import RevisePlan, ToolCall
 from app.providers.base import ModelCompletion
 
 
@@ -189,15 +193,41 @@ async def test_report_api_and_budget(tmp_path, monkeypatch):
     runner = Runner(store, DiscoveryGateway())
     runner.web_tools = tool_registry(search=fixture_search, read=fixture_read)
 
-    run = submit_task(client)
+    defaults = client.get("/api/research/read-settings").json()
+    assert defaults["limits"]["max_sources"] == {"min": 1, "max": 36}
+    assert client.post(
+        "/api/research/runs",
+        json={"task": "测试配置的读取数量。", "read_settings": {"max_sources": 37}},
+    ).status_code == 422
+    read_settings = {"max_sources": 2, "timeout_seconds": 12}
+    run = submit_task(client, budget={"max_steps": 7}, read_settings=read_settings)
     url = f"/api/research/runs/{run['id']}"
     assert client.get(f"{url}/report").status_code == 409
+    assert client.get(f"{url}/progress").json() == {
+        "read_settings": read_settings,
+        "plan": None,
+        "sources": [],
+        "findings": [],
+        "source_count": 0,
+        "finding_count": 0,
+    }
     await consume(store, runner, ttl=2, once=True)
     final = client.get(url).json()
     assert final["status"] == "succeeded", final
+    assert final["usage"]["steps"] == 7
     assert final["usage"]["tool_calls"] == 3
     assert final["report_available"]
     assert "checkpoint" not in final
+    progress = client.get(f"{url}/progress").json()
+    assert progress["read_settings"] == read_settings
+    assert progress["plan"]["version"] == 2
+    assert progress["source_count"] == progress["finding_count"] == 2
+    sources = {source["id"]: source for source in progress["sources"]}
+    for finding in progress["findings"]:
+        ref = finding["citations"][0]
+        source = sources[ref["source_id"]]
+        assert "text" not in source
+        assert {"id": ref["excerpt_id"], "text": finding["claim"]} in source["excerpts"]
     events = client.get(f"{url}/events").json()
     assert next(item for item in events if item["type"] == "tool.completed")["tool"] == "web_search"
     assert [item["plan_version"] for item in events if item["type"] == "plan.revised"] == [1, 2]
@@ -223,6 +253,51 @@ async def test_report_api_and_budget(tmp_path, monkeypatch):
     assert final["usage"]["steps"] <= 2
     assert not final["report_available"]
     assert "没有已核验" in final["reason"]
+    legacy = store.enqueue("旧任务不含读取配置。", "stepfun", employee_spec().budget.model_dump())
+    url = f"/api/research/runs/{legacy['id']}/progress"
+    assert client.get(url).json()["read_settings"] == {"max_sources": 36, "timeout_seconds": 60}
+
+
+async def test_read_limit_blocks_new_fetch_but_allows_cache(tmp_path, monkeypatch):
+    store = Store(tmp_path / "source-settings.sqlite3")
+    spec = employee_spec()
+    state = {
+        "employee": spec.model_dump(),
+        "plan": {"version": 1},
+        "sources": {},
+        "urls": {},
+        "observations": [],
+        "stalled": 0,
+        "read_settings": {"max_sources": 1, "timeout_seconds": 5},
+    }
+    run_id = store.enqueue("测试资料读取设置。", "stepfun", spec.budget.model_dump(), state)["id"]
+    lease = store.claim("reader")
+    read_timeouts = []
+    real_timeout = asyncio.timeout
+
+    @asynccontextmanager
+    async def recording_timeout(seconds):
+        read_timeouts.append(seconds)
+        async with real_timeout(seconds):
+            yield
+
+    monkeypatch.setattr(asyncio, "timeout", recording_timeout)
+    runner = Runner(store, DiscoveryGateway())
+    runner.web_tools = tool_registry(search=fixture_search, read=fixture_read)
+    for url in (URLS[SUBJECTS[0]], URLS[SUBJECTS[1]], URLS[SUBJECTS[0]]):
+        decision = ToolCall(kind="tool_call", tool="read_source", args={"url": url})
+        action = store.stage(lease, "tool_call", decision.model_dump())
+        run = store.get(run_id)
+        assert not await runner.call_tool(lease, run, run["checkpoint"], action, decision)
+
+    run = store.get(run_id)
+    assert run["usage"]["tool_calls"] == len(run["checkpoint"]["sources"]) == 1
+    assert read_timeouts == [5]
+    events = store.events(run_id)
+    tool_events = [item for item in events if item["type"].startswith("tool.")]
+    assert [item["type"] for item in tool_events] == ["tool.completed", "tool.error", "tool.completed"]
+    assert tool_events[1]["error_code"] == "source_limit"
+    assert "已复用缓存" in tool_events[2]["message"]
 
 
 async def test_retrieved_passages_support_conclusion_before_success(tmp_path):
@@ -320,6 +395,8 @@ def test_employee_concurrency_limit(tmp_path, monkeypatch):
     db = tmp_path / "concurrency.sqlite3"
     monkeypatch.setattr(settings, "research_db_path", db)
     monkeypatch.setattr(settings, "stepfun_api_key", "test-token")
+    spec = employee_spec().model_copy(update={"max_concurrent_runs": 1})
+    monkeypatch.setattr(research_routes, "employee_spec", lambda: spec)
     client = TestClient(create_app())
     store = Store(db)
     first = submit_task(client)
@@ -381,3 +458,149 @@ async def test_worker_process_recovers_inflight_decision(tmp_path, monkeypatch):
     ] == [1, 2]
     assert [item["plan_version"] for item in events if item["type"] == "plan.revised"] == [1, 2]
     assert store.get(run_id)["usage"]["model_calls"] == store.get(run_id)["usage"]["steps"] + 1
+
+
+def test_stale_worker_lease_fencing_rejects_late_writes(tmp_path, monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr("app.infra.state.sqlite.time.time", lambda: now)
+    store = Store(tmp_path / "fencing.sqlite3")
+    run = store.enqueue(
+        "测试过期租约写回拦截。",
+        "stepfun",
+        employee_spec().budget.model_dump(),
+    )
+    stale = store.claim("worker-old", ttl=30)
+    assert stale is not None
+    action = store.stage(stale, "decide", {"closing": False}, charge_decision=True)
+    now += 30
+    fresh = store.claim("worker-new", ttl=30)
+    assert fresh is not None and fresh.epoch == stale.epoch + 1
+    assert not store.renew(stale, ttl=30)
+    with pytest.raises(LeaseLost):
+        store.begin(stale, action["id"], "model")
+    with pytest.raises(LeaseLost):
+        store.commit(stale, action["id"], {}, {"stage": "model", "type": "model.decided"})
+    with pytest.raises(LeaseLost):
+        store.finish(stale, "failed", {}, {"stage": "model", "type": "run.failed"})
+    assert store.get(run["id"])["status"] == "running"
+
+
+async def test_retryable_429_recovers_and_fatal_401_fails_fast(tmp_path, monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr("app.infra.state.sqlite.time.time", lambda: now)
+
+    class Flaky429Gateway:
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, profile_id, messages, timeout, *, research_action=False):
+            self.calls += 1
+            if self.calls == 1:
+                raise ModelCallError(
+                    "模型请求失败（HTTP 429）。",
+                    retryable=True,
+                    retry_after=0.01,
+                    code="model_http_429",
+                    status_code=429,
+                )
+            return ModelCompletion(
+                json.dumps(tool_action("web_search", query="agent harness")),
+                "step-5",
+                {"usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            )
+
+    store = Store(tmp_path / "retry.sqlite3")
+    run = store.enqueue(
+        "测试 429 重试与 401 快速失败。",
+        "stepfun",
+        {"max_steps": 1, "max_model_calls": 3, "max_tool_calls": 1, "wall_seconds": 60},
+    )
+    gateway = Flaky429Gateway()
+    runner = Runner(store, gateway)
+    runner.web_tools = tool_registry(search=fixture_search, read=fixture_read)
+    await consume(store, runner, ttl=5, once=True)
+    waiting = store.get(run["id"])
+    assert waiting["status"] == "retry_wait"
+    assert waiting["retry_at"] > now
+    now = waiting["retry_at"]
+    await consume(store, runner, ttl=5, once=True)
+    events = store.events(run["id"])
+    assert any(
+        item["type"] == "action.retry" and item.get("error_code") == "model_http_429"
+        for item in events
+    )
+    assert any(
+        item["type"] == "model.decided" and item.get("usage", {}).get("total_tokens") == 60
+        for item in events
+    )
+
+    class AuthFailGateway:
+        async def complete(self, profile_id, messages, timeout, *, research_action=False):
+            raise ModelCallError(
+                "模型拒绝了凭证或模型访问权限。",
+                retryable=False,
+                code="model_credentials",
+                status_code=401,
+            )
+
+    bad = store.enqueue("测试 401 凭证失败。", "stepfun", employee_spec().budget.model_dump())
+    await consume(store, Runner(store, AuthFailGateway()), ttl=5, once=True)
+    final = store.get(bad["id"])
+    assert final["status"] == "failed"
+    assert final["usage"]["model_calls"] == 1
+    assert store.events(bad["id"])[-1]["error_code"] == "model_credentials"
+
+
+async def test_content_hash_dedup_blocked_hosts_and_lightweight_list(tmp_path):
+    store = Store(tmp_path / "dedup.sqlite3")
+    same_text = ["Identical README body explaining durable execution and sandbox isolation."]
+
+    async def dup_read(args, state):
+        if "docs.langchain.com" in args.url:
+            raise ToolError("资料地址使用未配置的域名 docs.langchain.com。", code="host_not_allowed")
+        return make_source(args.url, f"Doc {args.url[-1]}", same_text)
+
+    class TwoUrlGateway:
+        def __init__(self):
+            self.step = 0
+
+        async def complete(self, profile_id, messages, timeout, *, research_action=False):
+            self.step += 1
+            context = json.loads(messages[-1].content)
+            if self.step == 1:
+                action = tool_action("web_search", query="agent harness")
+            elif self.step == 2:
+                action = {
+                    "kind": "revise_plan",
+                    "subjects": ["Fixture A"],
+                    "candidate_sources": {"Fixture A": URLS["Fixture A"]},
+                    "dimensions": [DIMENSION],
+                    "questions": [],
+                    "reason": "核对去重与受阻域名记忆。",
+                }
+            elif self.step == 3:
+                action = tool_action("read_source", url=URLS["Fixture A"])
+            elif self.step == 4:
+                action = tool_action("read_source", url=URLS["Fixture B"])
+            elif self.step == 5:
+                action = tool_action(
+                    "read_source", url="https://docs.langchain.com/oss/python/langgraph/overview"
+                )
+            else:
+                assert context.get("blocked_hosts") == ["docs.langchain.com"]
+                assert len(context["read_source_index"]) == 1
+                action = {"kind": "finish", "selected_finding_ids": []}
+            return ModelCompletion(json.dumps(action, ensure_ascii=False), "step-5")
+
+    runner = Runner(store, TwoUrlGateway())
+    runner.web_tools = tool_registry(search=fixture_search, read=dup_read)
+    run = store.enqueue("测试内容去重与受阻域名。", "stepfun", employee_spec().budget.model_dump())
+    await consume(store, runner, ttl=5, once=True)
+
+    finished = store.get(run["id"])
+    assert len(finished["checkpoint"]["sources"]) == 1
+    assert finished["checkpoint"]["blocked_hosts"] == ["docs.langchain.com"]
+    events = store.events(run["id"])
+    assert any(item.get("error_code") == "host_not_allowed" for item in events)
+    listed = store.list_runs()
+    assert len(listed) == 1 and "checkpoint" not in listed[0] and "reason" in listed[0]

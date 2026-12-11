@@ -42,6 +42,7 @@ def checkpoint() -> dict:
         "findings": {},
         "searches": {},
         "urls": {},
+        "blocked_hosts": [],
         "observations": [],
         "stalled": 0,
     }
@@ -95,7 +96,8 @@ async def search_source(args: SourceSearchArgs, state: dict) -> dict:
     query = args.query.casefold()
     terms = {term for term in re.findall(r"[\w]+", query) if len(term) > 1}
     scored = []
-    for excerpt in source_excerpts(source["text"]):
+    minimum_length = 1 if source.get("attachment_kind") else 20
+    for excerpt in source_excerpts(source["text"], minimum_length=minimum_length):
         passage = excerpt["text"].casefold()
         score = sum(term in passage for term in terms) + 2 * (query in passage)
         if score:

@@ -60,13 +60,30 @@ CREATE TABLE IF NOT EXISTS research_reports (
     run_id TEXT PRIMARY KEY REFERENCES research_runs(id),
     body TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS research_run_history (
+    run_id TEXT PRIMARY KEY REFERENCES research_runs(id),
+    title TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    hidden_at REAL
+);
 """
 
 _SELECT_RUN = """
 SELECT r.*, a.kind AS pending_kind, a.payload AS pending_payload,
-       a.attempts AS pending_attempts
+       a.attempts AS pending_attempts, h.title, h.pinned
 FROM research_runs AS r
 LEFT JOIN research_actions AS a ON r.pending_id = a.id
+LEFT JOIN research_run_history AS h ON r.id = h.run_id
+"""
+
+_SELECT_RUN_SUMMARY = """
+SELECT r.id, r.task, r.profile_id, r.status, r.budget,
+       r.steps, r.model_calls, r.tool_calls,
+       r.deadline_at, r.retry_at, r.created_at, r.updated_at, r.report_available,
+       json_extract(r.checkpoint, '$.reason') AS reason, h.title, h.pinned
+FROM research_runs AS r
+LEFT JOIN research_run_history AS h ON r.id = h.run_id
 """
 
 
@@ -101,6 +118,8 @@ def _run(row: sqlite3.Row) -> Data:
     return {
         "id": row["id"],
         "task": row["task"],
+        "title": row["title"],
+        "pinned": bool(row["pinned"]),
         "profile_id": row["profile_id"],
         "status": row["status"],
         "budget": json.loads(row["budget"]),
@@ -112,6 +131,25 @@ def _run(row: sqlite3.Row) -> Data:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "report_available": bool(row["report_available"]),
+    }
+
+
+def _run_summary(row: sqlite3.Row) -> Data:
+    return {
+        "id": row["id"],
+        "task": row["task"],
+        "title": row["title"],
+        "pinned": bool(row["pinned"]),
+        "profile_id": row["profile_id"],
+        "status": row["status"],
+        "budget": json.loads(row["budget"]),
+        "usage": {name: row[name] for name in ("steps", "model_calls", "tool_calls")},
+        "deadline_at": row["deadline_at"],
+        "retry_at": row["retry_at"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "report_available": bool(row["report_available"]),
+        "reason": row["reason"],
     }
 
 
@@ -136,15 +174,22 @@ class Store:
             yield db
 
     def enqueue(
-        self, task: str, profile_id: str, budget: Data, checkpoint: Data | None = None
+        self,
+        task: str,
+        profile_id: str,
+        budget: Data,
+        checkpoint: Data | None = None,
+        *,
+        initial_model_calls: int = 0,
     ) -> Data:
         run_id = uuid4().hex
         now = time.time()
         with self._write() as db:
             db.execute(
                 """INSERT INTO research_runs
-                   (id, task, profile_id, status, budget, deadline_at, created_at, updated_at, checkpoint)
-                   VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                   (id, task, profile_id, status, budget, deadline_at, created_at, updated_at,
+                    checkpoint, model_calls)
+                   VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
                 (
                     run_id,
                     task,
@@ -154,9 +199,22 @@ class Store:
                     now,
                     now,
                     _json(checkpoint or {}),
+                    initial_model_calls,
                 ),
             )
             self._event(db, run_id, now, "queue", "run.queued", "任务已入队。")
+            if checkpoint and checkpoint.get("attachments"):
+                count = len(checkpoint["attachments"])
+                self._event(
+                    db,
+                    run_id,
+                    now,
+                    "tool",
+                    "attachments.prepared",
+                    f"已读取并保存 {count} 份用户附件。",
+                    attachment_count=count,
+                    model_calls=initial_model_calls,
+                )
             row = db.execute(_SELECT_RUN + " WHERE r.id = ?", (run_id,)).fetchone()
         return _run(row)
 
@@ -168,10 +226,44 @@ class Store:
     def list_runs(self, limit: int = 20) -> list[Data]:
         with closing(self._connect()) as db:
             rows = db.execute(
-                _SELECT_RUN + " ORDER BY r.created_at DESC, r.id DESC LIMIT ?",
+                _SELECT_RUN_SUMMARY
+                + """ WHERE h.hidden_at IS NULL
+                      ORDER BY COALESCE(h.pinned, 0) DESC, r.created_at DESC, r.id DESC LIMIT ?""",
                 (min(max(1, limit), 100),),
             ).fetchall()
-        return [_run(row) for row in rows]
+        return [_run_summary(row) for row in rows]
+
+    def update_history(self, run_id: str, changes: Data) -> Data | None:
+        with self._write() as db:
+            current = db.execute(
+                """SELECT h.title, h.pinned FROM research_runs AS r
+                   LEFT JOIN research_run_history AS h ON r.id = h.run_id
+                   WHERE r.id = ? AND h.hidden_at IS NULL""",
+                (run_id,),
+            ).fetchone()
+            if current is None:
+                return None
+            title = changes.get("title", current["title"])
+            pinned = changes.get("pinned", bool(current["pinned"]))
+            db.execute(
+                """INSERT INTO research_run_history (run_id, title, pinned) VALUES (?, ?, ?)
+                   ON CONFLICT(run_id) DO UPDATE SET title = excluded.title,
+                                                     pinned = excluded.pinned""",
+                (run_id, title, pinned),
+            )
+            row = db.execute(_SELECT_RUN + " WHERE r.id = ?", (run_id,)).fetchone()
+        return _run(row)
+
+    def hide_from_history(self, run_id: str) -> bool:
+        with self._write() as db:
+            updated = db.execute(
+                """INSERT INTO research_run_history (run_id, hidden_at)
+                   SELECT id, ? FROM research_runs WHERE id = ?
+                   ON CONFLICT(run_id) DO UPDATE SET
+                       hidden_at = COALESCE(research_run_history.hidden_at, excluded.hidden_at)""",
+                (time.time(), run_id),
+            )
+            return updated.rowcount == 1
 
     def events(self, run_id: str, after: int = 0, limit: int = 100) -> list[Data]:
         with closing(self._connect()) as db:
@@ -221,8 +313,8 @@ class Store:
                     raise BudgetExceeded(limit)
 
             state = json.loads(run["checkpoint"])
-            if synthesis_only and (run["profile_id"] == "demo" or not state.get("sources")):
-                raise ValueError("Standalone synthesis requires a live model and captured sources")
+            if synthesis_only and not state.get("sources"):
+                raise ValueError("Standalone synthesis requires captured sources")
             previous_reason = state.pop("reason", None)
             state.pop("repair", None)
             state["stalled"] = 0

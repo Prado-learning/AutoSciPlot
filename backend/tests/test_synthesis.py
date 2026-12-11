@@ -31,7 +31,12 @@ class RecordingGateway:
 
 
 def source(number=1, *, text="这是工具已保存的完整的官方说明。"):
-    return {"url": f"https://example.com/{number}", "title": f"官方说明 {number}", "text": text}
+    return {
+        "url": f"https://example.com/{number}",
+        "title": f"官方说明 {number}",
+        "text": text,
+        "excerpts": [{"id": "e1", "text": text}],
+    }
 
 
 @pytest.mark.asyncio
@@ -107,3 +112,89 @@ async def test_requeues_direct_report_after_decision_budget_exhaustion(tmp_path)
     assert finished["usage"] == {"steps": 1, "model_calls": 1, "tool_calls": 0}
     assert "## 结论" in store.report(record["id"])
     assert store.events(record["id"])[-1]["mode"] == "direct_markdown"
+
+
+@pytest.mark.asyncio
+async def test_evidence_deduplicates_content_hash_and_prioritizes_cited_sources():
+    state = {
+        "sources": {
+            "dup-1": {**source(1), "content_hash": "same-hash"},
+            "dup-2": {**source(2), "content_hash": "same-hash"},
+            **{
+                f"uncited-{i}": {**source(i + 10), "content_hash": f"h-{i}"}
+                for i in range(MAX_SOURCES)
+            },
+            "cited-late": {
+                **source(99, text="这是被已保存发现引用的关键架构文档。"),
+                "content_hash": "cited-hash",
+            },
+        },
+        "findings": {
+            "f-1": {
+                "id": "f-1",
+                "subject": "Framework",
+                "dimension": "架构",
+                "claim": "关键发现。",
+                "citations": [{"source_id": "cited-late", "excerpt_id": "e1"}],
+            }
+        },
+        "plan": {"subjects": ["Framework"], "dimensions": ["架构"]},
+    }
+    gateway = RecordingGateway("## 结论\n基于核心文档给出结论 [S1]。")
+
+    result = await synthesize_report(RUN, state, gateway, 30)
+
+    evidence = json.loads(gateway.messages[1].content)["已读资料"]
+    urls = [item["url"] for item in evidence]
+    assert len(evidence) == MAX_SOURCES
+    assert urls[0] == "https://example.com/99"
+    assert "https://example.com/2" not in urls
+    assert "[官方说明 99](https://example.com/99)" in result.markdown
+
+
+async def test_synthesis_repairs_once_and_forced_cutoff_marks_partial(tmp_path):
+    class FlakySynthesisGateway:
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, profile, messages, timeout, *, research_action):
+            self.calls += 1
+            if self.calls == 1:
+                return ModelCompletion("## 结论\n忘记写引用编号。", "step-5")
+            assert "上次成稿未通过校验" in messages[0].content
+            return ModelCompletion(
+                "## 结论\n修复后附上有效出处 [S1]。",
+                "step-5",
+                {"usage": {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165}},
+            )
+
+    store = Store(tmp_path / "forced-synthesis.sqlite3")
+    record = store.enqueue(
+        RUN["task"], RUN["profile_id"], Budget(max_steps=4, max_model_calls=4).model_dump()
+    )
+    lease = store.claim("worker-a")
+    state = {**checkpoint(), "sources": {"one": source()}, "stalled": 8}
+    store.stage(lease, "synthesize", {"trigger": "stalled"})
+    store.commit(
+        lease,
+        store.get(record["id"])["pending"]["id"],
+        state,
+        {"stage": "decision", "type": "action.finished"},
+        next_action={"kind": "synthesize", "payload": {"trigger": "stalled"}},
+    )
+    gateway = FlakySynthesisGateway()
+    runner = Runner(store, gateway)
+    await runner.run(lease)
+    assert store.get(record["id"])["status"] == "retry_wait"
+
+    lease2 = store.claim("worker-b")
+    assert lease2 is not None
+    await runner.run(lease2)
+
+    finished = store.get(record["id"])
+    assert finished["status"] == "partial"
+    assert "连续多步未获得新证据" in finished["checkpoint"]["reason"]
+    events = store.events(record["id"])
+    assert any(item["type"] == "report.repair" and item.get("error_code") == "synthesis_invalid" for item in events)
+    assert events[-1]["usage"]["total_tokens"] == 165
+    assert events[-1]["trigger"] == "stalled"

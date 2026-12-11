@@ -8,8 +8,8 @@ from app.infra.gateway.model_gateway import (
     ModelCallError,
     ModelGateway,
     ProfileDraft,
-    ProfileStore,
     PublicProfile,
+    open_profile_store,
 )
 from app.providers.base import ModelMessage
 
@@ -44,14 +44,14 @@ def _draft(data: dict) -> ProfileDraft:
 
 @router.get("", response_model=list[PublicProfile])
 def list_profiles() -> list[dict]:
-    return ProfileStore(settings.research_db_path).list_public()
+    return open_profile_store(settings.research_db_path.expanduser().resolve()).list_public()
 
 
 @router.post("", response_model=PublicProfile, status_code=201)
 async def save_profile(request: Request) -> dict:
     draft = _draft(await _read_payload(request))
     try:
-        return ProfileStore(settings.research_db_path).create(draft)
+        return open_profile_store(settings.research_db_path.expanduser().resolve()).create(draft)
     except ModelCallError as error:
         raise HTTPException(422, str(error)) from None
 

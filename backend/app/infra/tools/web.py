@@ -24,6 +24,10 @@ GITHUB_QUERY_FILLER = frozenset(
     {
         "architecture",
         "architectures",
+        "best",
+        "compare",
+        "comparison",
+        "context",
         "docs",
         "documentation",
         "example",
@@ -31,14 +35,69 @@ GITHUB_QUERY_FILLER = frozenset(
         "framework",
         "frameworks",
         "github",
+        "guide",
+        "list",
+        "mainstream",
         "official",
+        "open",
+        "open-source",
+        "opensource",
+        "overview",
+        "permission",
+        "permissions",
         "repository",
         "repositories",
         "runtime",
+        "source",
+        "state",
+        "system",
+        "systems",
+        "tool",
+        "tools",
+        "top",
+        "tutorial",
     }
 )
-DOCUMENT_SUFFIXES = (".md", ".markdown", ".mdx", ".rst", ".txt", ".adoc")
+NON_REPO_HYPHEN_PHRASES = frozenset(
+    {
+        "end-to-end",
+        "human-in-the-loop",
+        "long-running",
+        "multi-agent",
+        "open-source",
+        "out-of-the-box",
+        "real-time",
+        "state-of-the-art",
+        "step-by-step",
+    }
+)
+DOCUMENT_SUFFIXES = (
+    ".md",
+    ".markdown",
+    ".mdx",
+    ".rst",
+    ".txt",
+    ".adoc",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".go",
+    ".rs",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".json",
+)
 MAX_BYTES = 1_500_000
+
+
+def _github_headers(*, raw: bool = False) -> dict[str, str]:
+    headers = dict(GITHUB_RAW_HEADERS if raw else GITHUB_HEADERS)
+    if settings.github_token:
+        headers["Authorization"] = f"Bearer {settings.github_token}"
+    return headers
 
 
 def source_url(url: str, *, redirect: bool = False) -> str:
@@ -55,10 +114,13 @@ def source_url(url: str, *, redirect: bool = False) -> str:
         ):
             raise ValueError
     except ValueError as exc:
-        raise ToolError("资料地址必须是标准的公开 HTTPS URL。") from exc
+        raise ToolError("资料地址必须是标准的公开 HTTPS URL。", code="invalid_url") from exc
     if host not in settings.research_source_hosts:
         prefix = "资料重定向至" if redirect else "资料地址使用"
-        raise ToolError(f"{prefix}未配置的域名 {host[:120]}。请选择允许的官方文档或公开仓库。")
+        raise ToolError(
+            f"{prefix}未配置的域名 {host[:120]}。请选择允许的官方文档或公开仓库。",
+            code="host_not_allowed",
+        )
     return urlunsplit(("https", host, parts.path or "/", parts.query, ""))
 
 
@@ -79,20 +141,22 @@ async def get(client: httpx.AsyncClient, url: str, *, params=None, headers=None,
                     f"资料服务暂时不可用（HTTP {status}）。",
                     retryable=True,
                     retry_after=retry_after,
+                    code="rate_limited" if (status == 429 or limited) else f"http_{status}",
                 )
             if status >= 300:
                 raise ToolError(
                     f"资料服务返回 HTTP {status}。",
                     fatal=not source and status in (401, 403) and url == BRAVE_URL,
+                    code=f"http_{status}",
                 )
             chunks = bytearray()
             async for chunk in response.aiter_bytes():
                 chunks.extend(chunk)
                 if len(chunks) > MAX_BYTES:
-                    raise ToolError("资料超过单页读取上限。")
+                    raise ToolError("资料超过单页读取上限。", code="source_too_large")
             return bytes(chunks), response.headers.get("content-type", ""), None
     except httpx.RequestError as exc:
-        raise ToolError("资料服务连接超时或失败。", retryable=True) from exc
+        raise ToolError("资料服务连接超时或失败。", retryable=True, code="network_error") from exc
 
 
 def github_search_params(query: str) -> dict:
@@ -108,12 +172,20 @@ def github_search_params(query: str) -> dict:
     words = re.findall(r"[\w.-]+", query)
     if len(words) < 2:
         return params
+    slug = next(
+        (
+            word
+            for word in words
+            if word.count("-") >= 2 and word.casefold() not in NON_REPO_HYPHEN_PHRASES
+        ),
+        None,
+    )
+    if slug:
+        params["q"] = f"{slug} in:name"
+        return params
     if len(words) > 3:
-        slug = next((word for word in words if word.count("-") >= 2), None)
-        if slug:
-            params["q"] = f"{slug} in:name"
-            return params
-        meaningful = [word for word in words if word.casefold() not in GITHUB_QUERY_FILLER]
+        filler = GITHUB_QUERY_FILLER | NON_REPO_HYPHEN_PHRASES
+        meaningful = [word for word in words if word.casefold() not in filler]
         params["q"] = " ".join((meaningful or words)[:2])
     params["sort"] = "stars"
     params["order"] = "desc"
@@ -144,7 +216,7 @@ async def web_search(args: SearchArgs, state: dict) -> dict:
                 client,
                 GITHUB_URL,
                 params=params,
-                headers=GITHUB_HEADERS,
+                headers=_github_headers(),
             )
     try:
         data = json.loads(body)
@@ -184,12 +256,12 @@ async def web_search(args: SearchArgs, state: dict) -> dict:
     }
 
 
-def source_excerpts(text: str) -> list[dict[str, str]]:
+def source_excerpts(text: str, *, minimum_length: int = 20) -> list[dict[str, str]]:
     excerpts = []
     for line in text.split("\n\n"):
         for offset in range(0, len(line), 650):
             part = line[offset : offset + 650].strip()
-            if len(part) >= 20:
+            if len(part) >= minimum_length:
                 excerpts.append({"id": f"e{len(excerpts) + 1}", "text": part})
     return excerpts
 
@@ -241,7 +313,7 @@ async def read_github_document(client: httpx.AsyncClient, url: str) -> dict | No
     endpoint, params, title = request
     try:
         body, mime, redirect = await get(
-            client, endpoint, params=params, headers=GITHUB_RAW_HEADERS, source=True
+            client, endpoint, params=params, headers=_github_headers(raw=True), source=True
         )
         if redirect or not mime.startswith(("application/vnd.github.raw", "text/")):
             return None
@@ -279,5 +351,5 @@ async def read_source(args: ReadArgs, state: dict) -> dict:
         title = url
         paragraphs = re.split(r"\n\s*\n", body.decode("utf-8", errors="replace"))
     else:
-        raise ToolError("当前读取工具支持 HTML 和纯文本资料。")
+        raise ToolError("当前读取工具支持 HTML 和纯文本资料。", code="unsupported_content_type")
     return make_source(url, title, [value for value in paragraphs if value.strip()])
