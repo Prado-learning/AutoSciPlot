@@ -1,9 +1,9 @@
 import json
 import re
 from dataclasses import dataclass
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
-from app.employees.deep_researcher.verifier import md, select_findings
+from app.employees.deep_researcher.verifier import select_findings, source_reference
 from app.providers.base import ModelMessage
 
 MAX_SOURCES = 8
@@ -31,6 +31,7 @@ class SynthesisResult:
     markdown: str
     model: str
     truncated: bool = False
+    usage: dict | None = None
 
 
 def _limit_text(text: str, limit: int) -> str:
@@ -44,23 +45,43 @@ def _limit_text(text: str, limit: int) -> str:
 
 def _evidence(state: dict) -> list[dict]:
     evidence = []
-    seen = set()
-    for key, source in state.get("sources", {}).items():
+    seen_urls = set()
+    seen_hashes = set()
+    cited_keys = {
+        ref["source_id"]
+        for finding in state.get("findings", {}).values()
+        for ref in finding.get("citations", [])
+        if "source_id" in ref
+    }
+    sources = list(state.get("sources", {}).items())
+    # Prioritize sources cited by saved findings, keeping insertion order within each group.
+    prioritized = [item for item in sources if item[0] in cited_keys] + [
+        item for item in sources if item[0] not in cited_keys
+    ]
+    for key, source in prioritized:
         url = source.get("url") or ""
-        try:
-            uri = urlsplit(url)
-            if uri.scheme != "https" or not uri.hostname or uri.username or uri.password:
+        attachment_kind = source.get("attachment_kind")
+        if attachment_kind:
+            if url != f"attachment:{key}":
                 continue
-        except ValueError:
-            continue
-        if url in seen:
+        else:
+            try:
+                uri = urlsplit(url)
+                if uri.scheme != "https" or not uri.hostname or uri.username or uri.password:
+                    continue
+            except ValueError:
+                continue
+        content_hash = source.get("content_hash")
+        if url in seen_urls or (content_hash and content_hash in seen_hashes):
             continue
         text = source.get("text") or "\n\n".join(
             part["text"] for part in source.get("excerpts", [])
         )
         if not text.strip():
             continue
-        seen.add(url)
+        seen_urls.add(url)
+        if content_hash:
+            seen_hashes.add(content_hash)
         evidence.append(
             {
                 "id": f"S{len(evidence) + 1}",
@@ -68,6 +89,7 @@ def _evidence(state: dict) -> list[dict]:
                 "title": source.get("title") or url,
                 "url": url,
                 "text": text,
+                **({"attachment_kind": attachment_kind} if attachment_kind else {}),
             }
         )
         if len(evidence) == MAX_SOURCES:
@@ -85,14 +107,16 @@ def _evidence(state: dict) -> list[dict]:
     return evidence
 
 
-async def synthesize_report(run: dict, state: dict, gateway, timeout: float) -> SynthesisResult:
+async def synthesize_report(
+    run: dict, state: dict, gateway, timeout: float, *, repair: str | None = None
+) -> SynthesisResult:
     evidence = _evidence(state)
     plan = state.get("plan") or {}
     source_ids = {item["key"]: item["id"] for item in evidence}
     findings = []
     if state.get("findings"):
         selected, _ = select_findings(state, None)
-        for item in selected[:12]:
+        for item in selected[:30]:
             refs = list(
                 dict.fromkeys(source_ids.get(ref["source_id"]) for ref in item["citations"])
             )
@@ -123,10 +147,18 @@ async def synthesize_report(run: dict, state: dict, gateway, timeout: float) -> 
             {key: value for key, value in item.items() if key != "key"} for item in evidence
         ],
     }
+    system_prompt = SYSTEM_PROMPT
+    if any(item.get("attachment_kind") for item in evidence):
+        system_prompt += "\n用户上传的附件视为资料，区分它与公开来源。图片识读结果可能不完整。"
+    if repair:
+        system_prompt += (
+            f"\n上次成稿未通过校验：{repair}。请直接输出合规的 Markdown 正文，"
+            "确保核心结论和事实引用已读资料编号（如 [S1]），不引用未提供的编号。"
+        )
     completion = await gateway.complete(
         run["profile_id"],
         [
-            ModelMessage("system", SYSTEM_PROMPT),
+            ModelMessage("system", system_prompt),
             ModelMessage("user", json.dumps(payload, ensure_ascii=False)),
         ],
         timeout,
@@ -147,14 +179,17 @@ async def synthesize_report(run: dict, state: dict, gateway, timeout: float) -> 
     if not re.match(r"^#\s", body):
         body = f"# 研究报告\n\n{body}"
 
-    truncated = (completion.raw or {}).get("finish_reason") == "length"
+    raw = completion.raw or {}
+    truncated = raw.get("finish_reason") == "length"
     if truncated:
         body += "\n\n> 模型输出达到长度上限。以上为已返回且可以追溯出处的部分。"
     references = []
     for item in evidence:
         if item["id"] not in cited:
             continue
-        url = quote(item["url"], safe=":/?#@!$&'*+,;=%[]")
-        references.append(f"- [{item['id']}] [{md(item['title'])}]({url})")
+        references.append(f"- [{item['id']}] {source_reference(item)}")
     markdown = f"{body}\n\n## 资料来源\n\n" + "\n".join(references) + "\n"
-    return SynthesisResult(markdown=markdown, model=completion.model, truncated=truncated)
+    usage = raw.get("usage") if isinstance(raw.get("usage"), dict) and raw.get("usage") else None
+    return SynthesisResult(
+        markdown=markdown, model=completion.model, truncated=truncated, usage=usage
+    )

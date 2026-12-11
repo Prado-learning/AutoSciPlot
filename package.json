@@ -4,7 +4,7 @@
   "private": true,
   "description": "Agent framework for scientific and presentation figure generation.",
   "scripts": {
-    "dev:backend": "uvicorn app.main:app --app-dir backend --reload --host 0.0.0.0 --port 8000",
+    "dev:backend": "uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000",
     "dev:frontend": "npm --prefix frontend run dev",
     "test:backend": "pytest backend/tests",
     "lint:backend": "ruff check backend/app backend/tests",

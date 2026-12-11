@@ -5,11 +5,20 @@ from pydantic import BaseModel, ValidationError
 
 
 class ToolError(RuntimeError):
-    def __init__(self, message: str, *, retryable=False, retry_after=None, fatal=False):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        retry_after: float | None = None,
+        fatal: bool = False,
+        code: str = "tool_error",
+    ):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
         self.fatal = fatal
+        self.code = code
 
 
 @dataclass(frozen=True)

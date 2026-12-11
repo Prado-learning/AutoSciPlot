@@ -55,6 +55,15 @@ def md(value: str) -> str:
     return re.sub(r"([\\`*_{}\[\]()#+!|])", r"\\\1", value)
 
 
+def source_reference(source: dict) -> str:
+    title = md(source["title"])
+    if attachment_kind := source.get("attachment_kind"):
+        kind = "图片识读" if attachment_kind == "image" else "文档正文"
+        return f"{title}（用户附件，{kind}）"
+    url = quote(source["url"], safe=":/?#@!$&'*+,;=%[]")
+    return f"[{title}]({url})"
+
+
 def validate_conclusions(
     state: dict, findings: list[dict], conclusions: list[Conclusion]
 ) -> tuple[list[Conclusion], list[str]]:
@@ -203,13 +212,12 @@ def render_report(
         lines.extend(["## 来源与摘录", ""])
         for source_id, (index, excerpt_ids) in refs.items():
             source = state["sources"][source_id]
-            url = quote(source["url"], safe=":/?#@!$&'*+,;=%[]")
-            title = md(source["title"])
+            title = source_reference(source)
             fetched_at = source["fetched_at"][:10]
             fragments = "、".join(map(md, excerpt_ids))
             lines.extend(
                 [
-                    f"{index}. [{title}]({url})（读取于 {fetched_at}）",
+                    f"{index}. {title}（读取于 {fetched_at}）",
                     f"   来源 ID {md(source_id)}，片段 {fragments}。",
                     "",
                 ]

@@ -2,6 +2,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,13 +44,16 @@ class Settings(BaseSettings):
     research_allow_local_model_endpoints: bool = False
     research_allow_fake_ip_model_endpoints: bool = False
     brave_search_api_key: str | None = None
+    github_token: str | None = None
     research_allowed_hosts: str = (
         "github.com,raw.githubusercontent.com,docs.github.com,openai.com,developers.openai.com,"
         "platform.openai.com,learn.chatgpt.com,code.claude.com,docs.anthropic.com,anthropic.com,"
         "platform.claude.com,cursor.com,docs.cursor.com,docs.grok.com,geminicli.com,aider.chat,"
-        "arxiv.org,huggingface.co,developers.google.com,deepseek.com,www.deepseek.com"
+        "arxiv.org,huggingface.co,developers.google.com,deepseek.com,www.deepseek.com,"
+        "docs.langchain.com"
     )
     research_lease_seconds: float = 30.0
+    research_worker_concurrency: int = Field(default=2, ge=1, le=16)
 
     @property
     def cors_origin_list(self) -> list[str]:

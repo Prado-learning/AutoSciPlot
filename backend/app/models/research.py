@@ -19,10 +19,43 @@ class Budget(StrictModel):
     wall_seconds: int = Field(default=2700, ge=1, le=7200)
 
 
+SOURCE_READ_LIMITS = {
+    "max_sources": {"min": 1, "max": 36},
+    "timeout_seconds": {"min": 5, "max": 60},
+}
+
+
+class SourceReadSettings(StrictModel):
+    max_sources: int = Field(
+        default=18,
+        ge=SOURCE_READ_LIMITS["max_sources"]["min"],
+        le=SOURCE_READ_LIMITS["max_sources"]["max"],
+        strict=True,
+    )
+    timeout_seconds: int = Field(
+        default=25,
+        ge=SOURCE_READ_LIMITS["timeout_seconds"]["min"],
+        le=SOURCE_READ_LIMITS["timeout_seconds"]["max"],
+        strict=True,
+    )
+
+
+def source_read_settings(state: dict) -> SourceReadSettings:
+    if "read_settings" in state:
+        return SourceReadSettings.model_validate(state["read_settings"])
+    return SourceReadSettings(max_sources=36, timeout_seconds=60)
+
+
 class SubmitResearch(StrictModel):
     task: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=8000)]
     profile_id: ProfileID = "stepfun"
     budget: Budget | None = None
+    read_settings: SourceReadSettings | None = None
+
+
+class ResearchHistoryPatch(StrictModel):
+    title: Label | None = None
+    pinned: bool = Field(default=False, strict=True)
 
 
 class RevisePlan(StrictModel):

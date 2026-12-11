@@ -1,6 +1,7 @@
 import pytest
 
-from app.infra.tools.web import github_document_request, github_search_params
+from app.infra.tools.registry import ToolError
+from app.infra.tools.web import github_document_request, github_search_params, source_url
 
 
 def test_repository_and_document_urls_keep_canonical_repository_identity():
@@ -56,3 +57,34 @@ def test_explicit_searches_and_exact_slugs_are_preserved(query):
 )
 def test_exact_repository_reference_becomes_a_name_and_owner_filter(query):
     assert github_search_params(query) == {"q": "agent-repo in:name org:project-org", "per_page": 6}
+
+
+def test_open_source_and_compound_phrases_retain_domain_terms():
+    assert (
+        github_search_params(
+            "open source agent harness LangGraph OpenHands architecture tools state permissions"
+        )["q"]
+        == "agent harness"
+    )
+    assert github_search_params("human-in-the-loop agent harness framework")["q"] == "agent harness"
+    assert (
+        github_search_params("openai-agents-python architecture tools")["q"]
+        == "openai-agents-python in:name"
+    )
+
+
+def test_code_files_use_github_contents_endpoint():
+    request = github_document_request(
+        "https://github.com/openai/openai-agents-python/blob/main/src/agents/run.py"
+    )
+    assert request == (
+        "https://api.github.com/repos/openai/openai-agents-python/contents/src/agents/run.py",
+        {"ref": "main"},
+        "openai/openai-agents-python src/agents/run.py",
+    )
+
+
+def test_disallowed_host_sets_structured_error_code():
+    with pytest.raises(ToolError) as raised:
+        source_url("https://unconfigured-research-source.invalid/reference")
+    assert raised.value.code == "host_not_allowed"

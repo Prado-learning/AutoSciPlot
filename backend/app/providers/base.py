@@ -1,15 +1,30 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NotRequired, TypedDict
 
 
 Role = Literal["system", "user", "assistant"]
 
 
+class TextPart(TypedDict):
+    type: Literal["text"]
+    text: str
+
+
+class ImageURL(TypedDict):
+    url: str
+    detail: NotRequired[Literal["low", "high", "auto"]]
+
+
+class ImagePart(TypedDict):
+    type: Literal["image_url"]
+    image_url: ImageURL
+
+
 @dataclass(frozen=True)
 class ModelMessage:
     role: Role
-    content: str
+    content: str | list[TextPart | ImagePart]
 
 
 @dataclass(frozen=True)
